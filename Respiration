@@ -1,0 +1,323 @@
+import os
+import glob
+import re
+import joblib
+import numpy as np
+from scipy import signal
+from scipy.interpolate import interp1d
+from scipy.signal import medfilt
+from sklearn.decomposition import PCA
+from xgboost import XGBRegressor
+from sklearn.metrics import mean_absolute_error
+from CSIKit.reader import get_reader
+
+
+# 1. SIGNAL PROCESSING & FEATURE EXTRACTION
+
+def butter_bandpass_filter(data, lowcut, highcut, fs, order=4):
+    nyq = 0.5 * fs
+    low = lowcut / nyq
+    high = highcut / nyq
+    b, a = signal.butter(order, [low, high], btype='band')
+    y = signal.filtfilt(b, a, data, axis=0) 
+    return y
+
+def process_csi_file_fixed(filename):
+    reader = get_reader(filename)
+    csidata = reader.read_file(filename)
+
+    num_frames = len(csidata.frames)
+    num_subcarriers = csidata.frames[0].csi_matrix.shape[0]
+    csi_complex = np.zeros((num_frames, num_subcarriers), dtype=complex)
+    timestamps = np.array([frame.timestamp for frame in csidata.frames])
+    
+    for i, frame in enumerate(csidata.frames):
+        csi_complex[i, :] = frame.csi_matrix.flatten()
+
+    phase = np.angle(csi_complex) 
+    # Pilot and Null Removal 
+    PilotNullsubcarriers = [0, 1, 2, 3, 4, 5, 127, 128, 129, 251, 252, 253, 254, 255, 24, 52, 88, 116, 138, 166, 202, 230]
+    indices_to_remove = [i for i in PilotNullsubcarriers if i < phase.shape[1]]
+    phase_raw = np.delete(phase, indices_to_remove, axis=1)
+    # 2D Phase Sanitization 
+    phase_unwrapped_freq = np.unwrap(phase_raw, axis=1)
+    phase_sanitized = signal.detrend(phase_unwrapped_freq, axis=1)
+    phase_unwrapped_time = np.unwrap(phase_sanitized, axis=0)
+    phase_final = signal.detrend(phase_unwrapped_time, axis=0)
+    # Resampling
+    t_actual = timestamps - timestamps[0]
+    fixed_fs = 10.0
+    t_fixed = np.arange(0, t_actual[-1], 1.0 / fixed_fs)
+    interpolator = interp1d(t_actual, phase_final, axis=0, kind='linear', fill_value="extrapolate")
+    phase_resampled = interpolator(t_fixed)
+    # Outlier Removed using Hampel Filter
+    def hampel_1d(x, window_size=3, sigma=3):
+        x = x.copy()
+        n = len(x)
+        for i in range(window_size, n - window_size):
+            window = x[i - window_size : i + window_size + 1]
+            median = np.median(window)
+            mad = np.median(np.abs(window - median))
+            if mad == 0: continue
+            threshold = sigma * 1.4826 * mad
+            if np.abs(x[i] - median) > threshold:
+                x[i] = median
+        return x
+
+    Hampel_phase = np.apply_along_axis(hampel_1d, axis=0, arr=phase_resampled)
+    std_dev = np.std(Hampel_phase, axis=0)
+    std_dev[std_dev == 0] = 1 
+    phase_normalized = (Hampel_phase - np.mean(Hampel_phase, axis=0)) / std_dev
+    # Bandpass Filter
+    phase_filtered = butter_bandpass_filter(phase_normalized, 0.10, 0.70, fixed_fs)
+    # Subcarrier Selection
+    subcarrier_scores = []
+    for i in range(phase_filtered.shape[1]):
+        f_psd, Pxx = signal.welch(phase_filtered[:, i], fixed_fs)
+        mask = (f_psd >= 0.10) & (f_psd <= 0.70)
+        score = np.sum(Pxx[mask])
+        subcarrier_scores.append(score)
+
+    best_idx = np.argsort(subcarrier_scores)[-30:]
+    phase_selected = phase_filtered[:, best_idx]
+
+    pca = PCA(n_components=3)
+    principal_components = pca.fit_transform(phase_selected)
+    
+    return principal_components, fixed_fs
+
+def extract_advanced_features(window_data, fs=10.0):
+    """
+    Extracts Top-3 Peak frequencies and powers for each PCA component.
+    Total features: (3 components * 6 features) + 1 global estimate = 19 features.
+    """
+    features = []
+    best_rpm_estimate = 0
+    max_power_overall = 0
+    
+    for i in range(3):
+        signal_comp = window_data[:, i]
+        
+        f, Pxx = signal.welch(signal_comp, fs, nperseg=len(signal_comp))
+        mask = (f >= 0.10) & (f <= 0.70)
+        f_band = f[mask]
+        Pxx_band = Pxx[mask]
+        
+        if len(Pxx_band) > 0:
+            peaks, _ = signal.find_peaks(Pxx_band)
+            if len(peaks) > 0:
+                sorted_peaks_idx = peaks[np.argsort(Pxx_band[peaks])][::-1]
+                top3_freqs = []
+                top3_powers = []
+                for k in range(3):
+                    if k < len(sorted_peaks_idx):
+                        idx = sorted_peaks_idx[k]
+                        top3_freqs.append(f_band[idx] * 60)
+                        top3_powers.append(Pxx_band[idx])
+                    else:
+                        top3_freqs.append(0)
+                        top3_powers.append(0)
+            else:
+                idx = np.argmax(Pxx_band)
+                rpm = f_band[idx] * 60
+                power = Pxx_band[idx]
+                top3_freqs = [rpm, 0, 0]
+                top3_powers = [power, 0, 0]
+                
+            if top3_powers[0] > max_power_overall:
+                max_power_overall = top3_powers[0]
+                best_rpm_estimate = top3_freqs[0]
+        else:
+            top3_freqs = [0, 0, 0]
+            top3_powers = [0, 0, 0]
+            
+        features.extend(top3_freqs + top3_powers)
+        
+    features.append(best_rpm_estimate)
+    return np.array(features)
+# Smooth prediction (for Real-Time application)
+def smooth_predictions(preds, kernel_size=5):
+    if kernel_size % 2 == 0: kernel_size += 1
+    if len(preds) < kernel_size: return preds
+    return medfilt(preds, kernel_size=kernel_size)
+
+def estimate_respiration_dsp(window_data, fs=10.0):
+    """
+    DSP-only baseline baseline using PSD dominant peak.
+    """
+    best_rpm = 0
+    max_power = -np.inf
+
+    for i in range(3):
+        signal_comp = window_data[:, i]
+        f, Pxx = signal.welch(signal_comp, fs, nperseg=len(signal_comp))
+
+        mask = (f >= 0.10) & (f <= 0.70)
+        f_band = f[mask]
+        Pxx_band = Pxx[mask]
+
+        if len(Pxx_band) == 0:
+            continue
+
+        idx = np.argmax(Pxx_band)
+        rpm = f_band[idx] * 60
+        power = Pxx_band[idx]
+
+        if power > max_power:
+            max_power = power
+            best_rpm = rpm
+
+    return best_rpm
+
+
+# 2. BASE MODEL TRAINING 
+
+
+if __name__ == '__main__':
+
+    training_data_file = './data/respiration_features_bandpass_train2.npz'
+    test_folder = './test_data'
+    model_output_path = 'respiration_model_calibration.pkl'
+
+    try:
+        data = np.load(training_data_file)
+        X_train_full = data['X']
+        Y_train_full = data['Y']
+        
+        
+        best_model = XGBRegressor(
+            n_estimators=3500,
+            max_depth=4,
+            learning_rate=0.02,
+            subsample=0.8,
+            colsample_bytree=0.8,
+            random_state=42,
+            n_jobs=-1
+        )
+        best_model.fit(X_train_full, Y_train_full)
+
+        # Save the trained framework for future production deployment
+        joblib.dump(best_model, model_output_path)
+        print(f"Model artifact saved to: {model_output_path}")
+        
+    except Exception as e:
+        print(f"Error loading training datasets: {e}")
+        print("Please verify the file paths before running execution pipeline.")
+        exit()
+
+
+    # 3. DIGITAL TWIN CALIBRATION (PERSONALIZATION) & EVALUATION
+
+    if os.path.exists(test_folder):
+        test_files = glob.glob(os.path.join(test_folder, '*.pcap'))
+    
+        overall_errors = []
+        overall_no_calib_errors = []
+        overall_dsp_errors = []
+
+        for file_path in test_files:
+            filename = os.path.basename(file_path)
+            match = re.search(r'vs(\d+)', filename)
+            if not match: 
+                continue
+                
+            ground_truth = int(match.group(1))
+            
+            try:
+                features_data, fs = process_csi_file_fixed(file_path)
+                window_size = 300  
+                step_size = 5     
+                
+                X_new_file = []
+                for start in range(0, len(features_data) - window_size + 1, step_size):
+                    end = start + window_size
+                    window_segment = features_data[start:end, :] 
+                    if window_segment.shape[0] == window_size:
+                        feats = extract_advanced_features(window_segment, fs)
+                        X_new_file.append(feats)
+                        
+                X_new_file = np.array(X_new_file)
+                Y_new_file = np.array([ground_truth] * len(X_new_file))
+                
+                # ---------------------------------------------------------
+                # Baseline 1: DSP-Only Respiration Estimation
+                # ---------------------------------------------------------
+                dsp_preds = []
+                for start in range(0, len(features_data) - window_size + 1, step_size):
+                    end = start + window_size
+                    window_segment = features_data[start:end, :]
+                    if window_segment.shape[0] == window_size:
+                        dsp_rpm = estimate_respiration_dsp(window_segment, fs)
+                        dsp_preds.append(dsp_rpm)
+
+                dsp_preds = np.array(dsp_preds)
+
+                if len(X_new_file) < 10:
+                    print(f"{filename}: File length insufficient for calibration evaluation.")
+                    continue
+                    
+
+                # First 20% dedicated to local model adaptation (Personalized Calibration)
+                split_idx = int(len(X_new_file) * 0.20)
+                
+                X_calib = X_new_file[:split_idx]
+                Y_calib = Y_new_file[:split_idx]
+                
+                # Remaining 80% used for true performance validation
+                X_test = X_new_file[split_idx:]
+                Y_test = Y_new_file[split_idx:]
+                dsp_test = dsp_preds[split_idx:]
+
+                # Instantiate adaptive calibration layer
+                calibrated_model = XGBRegressor(
+                    n_estimators=50, 
+                    learning_rate=0.05, 
+                    max_depth=4, 
+                    random_state=42
+                )
+                
+                # Fast online transfer learning utilizing base model weights
+                calibrated_model.fit(X_calib, Y_calib, xgb_model=best_model)
+                
+
+                # Continuous Testing Evaluation
+
+                raw_preds = calibrated_model.predict(X_test)
+                
+                # Baseline 2: Standard Uncalibrated XGBoost Framework
+                no_calib_preds = best_model.predict(X_test)
+
+                # Compute performance profiles
+                dsp_mae = mean_absolute_error(Y_test, dsp_test)
+                no_calib_mae = mean_absolute_error(Y_test, no_calib_preds)
+
+                smoothed_preds = smooth_predictions(raw_preds, kernel_size=5)
+                avg_prediction = np.mean(smoothed_preds)
+                file_mae = mean_absolute_error(Y_test, smoothed_preds)
+                
+                overall_errors.append(file_mae)
+                overall_no_calib_errors.append(no_calib_mae)
+                overall_dsp_errors.append(dsp_mae)
+                
+                print(f"Processing File: {filename} (First 20% calibrated)")
+                print(f"   Ground Truth: {ground_truth} RPM")
+                print(f"   Estimated Rate (Calibrated): {avg_prediction:.2f} RPM")
+                print(f"   DSP-only MAE: {dsp_mae:.2f} RPM")
+                print(f"   Uncalibrated XGBoost MAE: {no_calib_mae:.2f} RPM")
+                print(f"   Calibrated Digital Twin MAE: {file_mae:.2f} RPM")
+
+                
+            except Exception as e:
+                print(f"Error during file execution pipeline {filename}: {e}")
+
+        # Final Performance Aggregations
+        if overall_errors:
+
+            print("CROSS-SUBJECT PIPELINE SUMMARY REPORT")
+
+            print(f"Overall Average DSP-Only MAE: {np.mean(overall_dsp_errors):.2f} RPM")
+            print(f"Overall Average Uncalibrated XGBoost MAE: {np.mean(overall_no_calib_errors):.2f} RPM")
+            print(f"Overall Average Calibrated Digital Twin MAE: {np.mean(overall_errors):.2f} RPM")
+
+    else:
+        print(f"Target folder configuration missing at: {test_folder}")

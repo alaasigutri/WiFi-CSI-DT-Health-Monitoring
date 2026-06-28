@@ -1,0 +1,230 @@
+import numpy as np
+import joblib
+from scipy import signal
+from scipy.interpolate import interp1d
+from sklearn.decomposition import PCA
+from xgboost import XGBRegressor
+
+from CSIKit.reader import get_reader
+
+
+# CONFIGURATION & CONSTANTS
+
+RESPIRATION_MODEL_PATH = "./models/respiration_model_calibration.pkl"
+
+PILOT_NULL_SUBCARRIERS = [
+    0, 1, 2, 3, 4, 5, 127, 128, 129, 251, 252, 253, 254, 255, 
+    24, 52, 88, 116, 138, 166, 202, 230
+]
+
+
+
+# SIGNAL PROCESSING FUNCTIONS
+
+def butter_bandpass_filter(data, lowcut, highcut, fs, order=4):
+    """
+    Applies a Butterworth bandpass filter to isolate human breathing frequencies.
+    """
+    nyq = 0.5 * fs
+    low = lowcut / nyq
+    high = highcut / nyq
+    b, a = signal.butter(order, [low, high], btype='band')
+    y = signal.filtfilt(b, a, data, axis=0) 
+    return y
+
+def process_csi_file_fixed(filename):
+
+    reader = get_reader(filename)
+    csidata = reader.read_file(filename)
+
+    num_frames = len(csidata.frames)
+    num_subcarriers = csidata.frames[0].csi_matrix.shape[0]
+    csi_complex = np.zeros((num_frames, num_subcarriers), dtype=complex)
+    timestamps = np.array([frame.timestamp for frame in csidata.frames])
+    
+    for i, frame in enumerate(csidata.frames):
+        csi_complex[i, :] = frame.csi_matrix.flatten()
+
+    phase = np.angle(csi_complex) 
+    
+    indices_to_remove = [i for i in PILOT_NULL_SUBCARRIERS if i < phase.shape[1]]
+    phase_raw = np.delete(phase, indices_to_remove, axis=1)
+
+    # Phase unwrapping and detrending
+    phase_unwrapped_freq = np.unwrap(phase_raw, axis=1)
+    phase_sanitized = signal.detrend(phase_unwrapped_freq, axis=1)
+    phase_unwrapped_time = np.unwrap(phase_sanitized, axis=0)
+    phase_final = signal.detrend(phase_unwrapped_time, axis=0)
+
+    # Resample to a fixed frequency of 10 Hz
+    t_actual = timestamps - timestamps[0]
+    fixed_fs = 10.0
+    t_fixed = np.arange(0, t_actual[-1], 1.0 / fixed_fs)
+    interpolator = interp1d(t_actual, phase_final, axis=0, kind='linear', fill_value="extrapolate")
+    phase_resampled = interpolator(t_fixed)
+
+    def hampel_1d(x, window_size=3, sigma=3):
+        x = x.copy()
+        n = len(x)
+        for i in range(window_size, n - window_size):
+            window = x[i - window_size : i + window_size + 1]
+            median = np.median(window)
+            mad = np.median(np.abs(window - median))
+            if mad == 0: continue
+            threshold = sigma * 1.4826 * mad
+            if np.abs(x[i] - median) > threshold:
+                x[i] = median
+        return x
+
+    # Apply Hampel filter and normalize
+    Hampel_phase = np.apply_along_axis(hampel_1d, axis=0, arr=phase_resampled)
+    std_dev = np.std(Hampel_phase, axis=0)
+    std_dev[std_dev == 0] = 1 
+    phase_normalized = (Hampel_phase - np.mean(Hampel_phase, axis=0)) / std_dev
+
+    # Filter frequencies (0.10 Hz to 0.70 Hz -> 6 to 42 RPM)
+    phase_filtered = butter_bandpass_filter(phase_normalized, 0.10, 0.70, fixed_fs)
+
+    # Select the top 30 subcarriers with the highest power in the breathing range
+    subcarrier_scores = []
+    for i in range(phase_filtered.shape[1]):
+        f_psd, Pxx = signal.welch(phase_filtered[:, i], fixed_fs)
+        mask = (f_psd >= 0.10) & (f_psd <= 0.70)
+        score = np.sum(Pxx[mask])
+        subcarrier_scores.append(score)
+
+    best_idx = np.argsort(subcarrier_scores)[-30:]
+    phase_selected = phase_filtered[:, best_idx]
+
+    # Apply PCA to extract top 3 components
+    pca = PCA(n_components=3)
+    principal_components = pca.fit_transform(phase_selected)
+    
+    # Store the best raw breathing wave for dashboard visualization
+    breathing_wave = phase_filtered[:, best_idx[0]]
+    
+    return principal_components, fixed_fs, breathing_wave
+
+
+# ==========================================
+# FEATURE EXTRACTION
+# ==========================================
+def extract_advanced_features(window_data, fs=10.0):
+    """
+    Extracts the top-3 frequency peaks and their power magnitudes from the PSD 
+    to be used as features for the XGBoost regression model.
+    """
+    features = []
+    best_rpm_estimate = 0
+    max_power_overall = 0
+    
+    for i in range(3):
+        signal_comp = window_data[:, i]
+        
+        f, Pxx = signal.welch(signal_comp, fs, nperseg=len(signal_comp))
+        mask = (f >= 0.10) & (f <= 0.70)
+        f_band = f[mask]
+        Pxx_band = Pxx[mask]
+        
+        if len(Pxx_band) > 0:
+            peaks, _ = signal.find_peaks(Pxx_band)
+            if len(peaks) > 0:
+                sorted_peaks_idx = peaks[np.argsort(Pxx_band[peaks])][::-1]
+                top3_freqs = []
+                top3_powers = []
+                for k in range(3):
+                    if k < len(sorted_peaks_idx):
+                        idx = sorted_peaks_idx[k]
+                        top3_freqs.append(f_band[idx] * 60)
+                        top3_powers.append(Pxx_band[idx])
+                    else:
+                        top3_freqs.append(0)
+                        top3_powers.append(0)
+            else:
+                idx = np.argmax(Pxx_band)
+                rpm = f_band[idx] * 60
+                power = Pxx_band[idx]
+                top3_freqs = [rpm, 0, 0]
+                top3_powers = [power, 0, 0]
+                
+            if top3_powers[0] > max_power_overall:
+                max_power_overall = top3_powers[0]
+                best_rpm_estimate = top3_freqs[0]
+        else:
+            top3_freqs = [0, 0, 0]
+            top3_powers = [0, 0, 0]
+            
+        features.extend(top3_freqs + top3_powers)
+        
+    features.append(best_rpm_estimate)
+    return np.array(features)
+
+
+
+# MAIN DASHBOARD INTEGRATION
+
+def analyze_respiration(pcap_path, window_size=300, step_size=5):
+    """
+    Processes the CSI file and estimates the Respiration Rate (RPM) using a 
+    calibrated Digital Twin model.
+
+    Returns:
+        - breathing_rpm (float): The predicted breathing rate in RPM.
+        - wave (ndarray): The raw breathing wave for plotting (last 100 points).
+        - condition (str): Status string ('Normal', 'Low (Bradypnea)', or 'High (Tachypnea)').
+    """
+    try:
+        features_data, fs, breathing_wave = process_csi_file_fixed(pcap_path)
+
+        # Extract features over windows
+        X_windows = []
+        for start in range(0, len(features_data) - window_size + 1, step_size):
+            end = start + window_size
+            window = features_data[start:end, :]
+            if window.shape[0] == window_size:
+                feats = extract_advanced_features(window, fs)
+                X_windows.append(feats)
+                
+        if len(X_windows) == 0:
+            return None, None, "Unknown"
+
+        X_windows = np.array(X_windows)
+
+        # Load base model for Digital Twin Calibration
+        best_model = joblib.load(RESPIRATION_MODEL_PATH)
+        
+        # Calibration on the first 20% of the session
+        split_idx = max(1, int(len(X_windows) * 0.20))
+        X_calib = X_windows[:split_idx]
+        Y_calib_dummy = best_model.predict(X_calib)
+        
+        calibrated_model = XGBRegressor(
+            n_estimators=50,
+            learning_rate=0.05,
+            max_depth=4,
+            random_state=42
+        )
+        
+        # Fit personal calibration model using base weights
+        calibrated_model.fit(X_calib, Y_calib_dummy, xgb_model=best_model.get_booster())
+
+        # Final RPM Prediction
+        preds = calibrated_model.predict(X_windows[split_idx:])
+        breathing_rpm = float(np.mean(preds))
+
+        # Diagnose Condition based on standard medical thresholds
+        if 12 <= breathing_rpm <= 20:
+            condition = "Normal"
+        elif breathing_rpm < 12:
+            condition = "Low (Bradypnea)"
+        else:
+            condition = "High (Tachypnea)"
+
+        # Extract the last 100 points of the wave for real-time visualization
+        wave = breathing_wave[-100:] if len(breathing_wave) >= 100 else breathing_wave
+
+        return round(breathing_rpm, 1), wave, condition
+
+    except Exception as e:
+        print(f"Respiration Error: {e}")
+        return None, None, "Error"

@@ -1,0 +1,401 @@
+import os
+import gc
+import pickle
+import numpy as np
+import tensorflow as tf
+from tensorflow.keras import layers, models
+from CSIKit.reader import get_reader
+from CSIKit.util import csitools
+from scipy.ndimage import median_filter
+from sklearn.preprocessing import StandardScaler
+
+
+# System Configuration
+
+WINDOW_SIZE = 100
+STEP_SIZE = 10
+EPOCHS = 50
+BATCH_SIZE = 32
+PACKETS_PER_SECOND = 10.0
+
+PILOT_NULL_SUBCARRIERS = [
+    0, 1, 2, 3, 4, 5, 127, 128, 129, 251, 252, 253, 254, 255,
+    24, 52, 88, 116, 138, 166, 202, 230
+]
+
+
+# 1. DATA EXTRACTION & PREPROCESSING
+
+
+def extract_raw_csi(pcap_path):
+    # Extract raw CSI magnitude differences (Delta CSI) from pcap file
+
+    
+    csiread = get_reader(pcap_path)
+    csidata = csiread.read_file(pcap_path)
+    csi, frames, subcarrier = csitools.get_CSI(csidata)
+    del csidata
+
+    actual_nfft = csi.shape[1]
+    csi_buff = np.zeros((frames, actual_nfft), dtype=np.float64)
+
+    for k in range(frames):
+        current = np.abs(csi[k, :, 0, 0])
+        if current.shape[0] == actual_nfft:
+            csi_buff[k, :] = current
+
+    # Remove pilot/null subcarriers
+    if actual_nfft == 256:
+        csi_buff = np.delete(csi_buff, PILOT_NULL_SUBCARRIERS, axis=1)
+
+    # Median filter for noise reduction
+    for sc in range(csi_buff.shape[1]):
+        csi_buff[:, sc] = median_filter(csi_buff[:, sc], size=3)
+
+    csi_clean = np.nan_to_num(csi_buff)
+    
+    # Compute Delta CSI (temporal changes)
+    csi_diff = np.abs(np.diff(csi_clean, axis=0))
+    csi_diff = np.vstack([np.zeros((1, csi_diff.shape[1])), csi_diff])
+
+    return csi_diff
+
+
+def create_ae_windows(data, window_size, step_size):
+    # Create sliding windows for Autoencoder training/testing
+    windows = []
+    for start in range(0, len(data) - window_size + 1, step_size):
+        end = start + window_size
+        w = data[start:end]
+        if w.shape[0] == window_size:
+            windows.append(w)
+    return np.array(windows)
+
+
+
+# 2. AUTOENCODER MODEL
+
+def build_autoencoder(input_shape):
+    # Build Convolutional Autoencoder for anomaly detection
+    encoder_input = tf.keras.Input(shape=input_shape)
+    
+    # Encoder
+    x = layers.Conv1D(32, 3, padding='same', activation='relu')(encoder_input)
+    x = layers.MaxPooling1D(2, padding='same')(x)
+    x = layers.Conv1D(64, 3, padding='same', activation='relu')(x)
+    bottleneck = layers.MaxPooling1D(2, padding='same')(x)
+    
+    # Decoder
+    x = layers.Conv1D(64, 3, padding='same', activation='relu')(bottleneck)
+    x = layers.UpSampling1D(2)(x)
+    x = layers.Conv1D(32, 3, padding='same', activation='relu')(x)
+    x = layers.UpSampling1D(2)(x)
+    decoder_output = layers.Conv1D(input_shape[1], 3, padding='same', activation='linear')(x)
+    
+    autoencoder = models.Model(encoder_input, decoder_output)
+    autoencoder.compile(optimizer='adam', loss='mse')
+    return autoencoder
+
+
+
+# 3. TRAINING
+
+def train_system(folder_path):
+    #Train Autoencoder on normal activities and save thresholds
+    
+    files = [os.path.join(folder_path, f) for f in os.listdir(folder_path) 
+             if f.endswith(".pcap")]
+    
+    # Extract all data
+    all_raw_data = []
+    for file in files:
+        raw_data = extract_raw_csi(file)
+        if raw_data is not None and len(raw_data) > 0:
+            all_raw_data.append(raw_data)
+    
+    # Combine & clean
+    master_raw_array = np.concatenate(all_raw_data, axis=0).astype(np.float32)
+    master_raw_array[np.isinf(master_raw_array)] = 0.0
+    master_raw_array[np.isnan(master_raw_array)] = 0.0
+    
+    # Clip outliers
+    p99 = np.percentile(master_raw_array, 99.0)
+    safe_max = min(p99, 2000.0)
+    with open("safe_max.pkl", "wb") as f:
+        pickle.dump(safe_max, f)
+    master_raw_array = np.clip(master_raw_array, a_min=0.0, a_max=safe_max)
+    
+    # Scale data
+    scaler = StandardScaler()
+    master_scaled = scaler.fit_transform(master_raw_array)
+    with open("master_scaler.pkl", "wb") as f:
+        pickle.dump(scaler, f)
+    
+    del master_raw_array
+    gc.collect()
+    
+    # Create windows
+    X_train = create_ae_windows(master_scaled, WINDOW_SIZE, STEP_SIZE)
+    print(f"Training dataset shape: {X_train.shape}")
+    
+    del master_scaled
+    gc.collect()
+    
+    # Build & train model
+    input_shape = (X_train.shape[1], X_train.shape[2])
+    autoencoder = build_autoencoder(input_shape)
+    
+    print("Training Model...")
+    autoencoder.fit(
+        X_train, X_train,epochs=EPOCHS, batch_size=BATCH_SIZE, validation_split=0.2, shuffle=True)
+    autoencoder.save("har_autoencoder.h5")
+    
+    # Calculate thresholds
+    mse_train = np.zeros(len(X_train), dtype=np.float32)
+    chunk_size = 1000
+    
+    for i in range(0, len(X_train), chunk_size):
+        end = i + chunk_size
+        chunk = X_train[i:end]
+        recon_chunk = autoencoder.predict(chunk, batch_size=BATCH_SIZE, verbose=0)
+        mse_train[i:end] = np.mean(np.square(chunk - recon_chunk), axis=(1, 2))
+        del chunk, recon_chunk
+        gc.collect()
+    
+    threshold_mse = np.percentile(mse_train, 99)
+    delta = np.abs(np.diff(mse_train))
+    delta_mse_train = np.insert(delta, 0, 0)
+    threshold_delta = np.mean(delta_mse_train) + 2.5 * np.std(delta_mse_train)
+    
+    with open("thresholds.pkl", "wb") as f:
+        pickle.dump({'mse': threshold_mse, 'delta': threshold_delta}, f)
+    
+    print(f"MSE Threshold: {threshold_mse:.5f}")
+    print(f"Delta Threshold: {threshold_delta:.5f}")
+
+
+
+# 4. FALL DETECTION (PERSONALIZED THRESHOLD)
+
+def calibrate_and_test_fall(test_file, calibration_seconds=60, skip_seconds=5):
+    #Test for falls with personalized calibration per subject
+    
+    with open("safe_max.pkl", "rb") as f:
+        safe_max = pickle.load(f)
+    autoencoder = tf.keras.models.load_model("har_autoencoder.h5")
+    
+    print(f"Processing: {test_file}")
+    test_raw = extract_raw_csi(test_file)
+    test_raw[np.isinf(test_raw)] = 0.0
+    test_raw[np.isnan(test_raw)] = 0.0
+    test_raw = np.clip(test_raw, 0.0, safe_max)
+    
+    # Skip initial noisy seconds
+    skip_frames = int(skip_seconds * PACKETS_PER_SECOND)
+    if len(test_raw) > skip_frames:
+        test_raw = test_raw[skip_frames:]
+
+    
+    # Calibration phase 
+    calib_frames = int(calibration_seconds * PACKETS_PER_SECOND)
+    calib_frames = min(calib_frames, int(len(test_raw) * 0.60))
+    calib_raw_data = test_raw[:calib_frames]
+    
+    personal_scaler = StandardScaler()
+    personal_scaler.fit(calib_raw_data)
+    
+    test_scaled = personal_scaler.transform(test_raw)
+    X_test = create_ae_windows(test_scaled, WINDOW_SIZE, STEP_SIZE)
+    
+    # Predict & calculate MSE
+    reconstructions = autoencoder.predict(X_test, verbose=0)
+    mse_test = np.mean(np.square(X_test - reconstructions), axis=(1, 2))
+    
+    delta = np.abs(np.diff(mse_test))
+    delta_mse = np.insert(delta, 0, 0)
+    
+    # Personalized threshold
+    calibration_windows = int(calib_frames / STEP_SIZE)
+    calib_mse = mse_test[:calibration_windows]
+    personal_mean = np.mean(calib_mse)
+    personal_std = np.std(calib_mse)
+    PERSONAL_THRESHOLD = personal_mean + 2.1 * personal_std
+    
+    print(f"Calibration windows: {calibration_windows}")
+    print(f"Personal mean: {personal_mean:.4f}")
+    print(f"Personal std:  {personal_std:.4f}")
+    print(f"Personal Threshold: {PERSONAL_THRESHOLD:.4f}")
+    
+    # Analyze anomalies for Post-Fall Immobility
+    candidates = np.where(mse_test > PERSONAL_THRESHOLD)[0]
+    valid_spikes = [idx for idx in candidates
+                    if idx >= calibration_windows and idx < (len(mse_test) - 25)]
+    
+    actual_falls = 0
+    last_confirmed_fall = -50
+    confirmed_indices = []
+    
+    for idx in valid_spikes:
+        # Skip windows too close to previous fall
+        if idx - last_confirmed_fall < 20:
+            continue
+        
+        # Filter extreme environmental noise
+        if mse_test[idx] > 3.5 * personal_mean:
+            print(f"  Window {idx} Ignored: Extreme Spike (Hardware Noise)")
+            continue
+        
+        # Post-fall analysis
+        post_short = mse_test[idx + 1: idx + 8]
+        post_medium = mse_test[idx + 1: idx + 16]
+        var_short = np.var(post_short)
+        var_medium = np.var(post_medium)
+        mean_post = np.mean(post_medium)
+        mse_at_spike = mse_test[idx]
+        ratio = mse_at_spike / PERSONAL_THRESHOLD
+        
+        print(f"  Window {idx} | var_short={var_short:.5f} | "
+              f"var_medium={var_medium:.5f} | MSE={mse_at_spike:.5f} | ratio={ratio:.3f}")
+        
+        # Dynamic variance thresholds
+        allowed_var_short = max(0.005, personal_std * 0.25)
+        allowed_var_medium = max(0.010, personal_std * 0.45)
+        
+        # Fall confirmation conditions
+        cond_immobile_short = var_short < allowed_var_short
+        cond_immobile_medium = var_medium < allowed_var_medium
+        cond_elevated_post = mean_post > personal_mean
+        cond_after_calib = idx >= calibration_windows
+        
+        if (cond_immobile_short and cond_immobile_medium and 
+            cond_elevated_post and cond_after_calib):
+            actual_falls += 1
+            last_confirmed_fall = idx
+            confirmed_indices.append(idx)
+            print(f"Confirmed: Real Fall ")
+        else:
+            failed = []
+            if not cond_immobile_short:
+                failed.append(f"var_short={var_short:.4f}>{allowed_var_short:.4f}")
+            if not cond_immobile_medium:
+                failed.append(f"var_medium={var_medium:.4f}>{allowed_var_medium:.4f}")
+            if not cond_elevated_post:
+                failed.append("post_mean not elevated")
+            print(f"    Ignored: {', '.join(failed)}")
+    
+    print(f"\nMean MSE: {np.mean(mse_test):.5f}")
+    if actual_falls > 0:
+        print(f"\n   ALERT: FALL DETECTED! ({actual_falls} fall(s))")
+    else:
+        print("\nNormal Activity. No falls detected.")
+    
+    return confirmed_indices, mse_test
+
+
+
+# 5. EVALUATION
+
+def convert_windows_to_time(window_indices):
+    """Convert window indices to time in seconds."""
+    return [((idx * STEP_SIZE) / PACKETS_PER_SECOND) + 5.0 for idx in window_indices]
+
+
+def evaluate_falls(fall_files, true_times_seconds, tolerance_sec=20):
+    """Evaluate fall detection sensitivity (TP/(TP+FN))."""
+    TP = 0
+    FN = 0
+    
+    print("\n=============== FALL EVALUATION ===============")
+    
+    for file, true_time in zip(fall_files, true_times_seconds):
+        detected_indices, _ = calibrate_and_test_fall(file)
+        detected_times = convert_windows_to_time(detected_indices)
+        
+        detected = any(abs(t - true_time) <= tolerance_sec for t in detected_times)
+        
+        if detected:
+            TP += 1
+            status = "TP"
+        else:
+            FN += 1
+            status = "FN"
+        
+        formatted_times = [f"{t:.1f}" for t in detected_times]
+        print(f"{os.path.basename(file)} -> {status} | "
+              f"True: {true_time:.1f}s | Detected: [{', '.join(formatted_times)}]")
+    
+    sensitivity = TP / (TP + FN + 1e-8)
+    print(f"\nSensitivity: {sensitivity*100:.2f}%")
+    return sensitivity
+
+
+def evaluate_normals(normal_files):
+    """Evaluate fall detection specificity (TN/(TN+FP))."""
+    TN = 0
+    FP = 0
+    
+    print("\n=============== NORMAL EVALUATION ===============")
+    
+    for file in normal_files:
+        detected_indices, _ = calibrate_and_test_fall(file)
+        
+        if len(detected_indices) == 0:
+            TN += 1
+            status = "TN"
+        else:
+            FP += 1
+            status = "FP"
+        
+        print(f"{os.path.basename(file)} -> {status} | detections: {len(detected_indices)}")
+    
+    specificity = TN / (TN + FP + 1e-8)
+    print(f"\nSpecificity: {specificity*100:.2f}%")
+    return specificity
+
+
+# ==========================================
+# 6. MAIN EXECUTION
+# ==========================================
+
+if __name__ == '__main__':
+    
+    # ---- Configuration ----
+    TRAIN_FOLDER = "./data/HAR_data"
+    TEST_FILE = "./data/test_files/noac_calib_fall3.pcap"
+    
+    # ---- Step 1: Train (uncomment to train) ----
+    # train_system(TRAIN_FOLDER)
+    
+    # ---- Step 2: Test single file ----
+    calibrate_and_test_fall(TEST_FILE)
+    
+    # ---- Evaluation Data ----
+    fall_files = [
+        "./data/test_files/noac_calib_fall3.pcap",
+        "./data/test_files/noac_calib_fall2.pcap",
+        "./data/test_files/noac_calib_fall1.pcap",
+        "./data/test_files/falldemo3_calib.pcap",
+        "./data/test_files/falldemo2_calib.pcap",
+        "./data/test_files/falldemo1_calib.pcap",
+        "./data/test_files/demo4.pcap",
+        "./data/test_files/demo3.pcap",
+        "./data/test_files/demo1.pcap"
+    ]
+    
+    true_times = [101, 94, 91, 106, 84, 87, 96, 148, 92]
+    
+    normal_files = [
+        "./data/test_files/noac_calib.pcap",
+        "./data/test_files/laying_session6_p2_clean.pcap",
+        "./data/HAR_data/vs23_p1_sit_corn_16m copy.pcap",
+        "./data/HAR_data/vs12_14m_lye_mid copy.pcap",
+        "./data/test_files/empty_room_session6_p2_clean.pcap",
+        "./data/test_files/sitting_session6_p2_clean.pcap",
+        "./data/HAR_data/vs26_14m_lye_stom copy.pcap",
+        "./data/grad_data/vs28_p1_lye_back_14m.pcap",
+        "./data/grad_data/empty1.pcap"
+    ]
+    
+    #  Step 3: Evaluate 
+    evaluate_falls(fall_files, true_times)
+    evaluate_normals(normal_files)

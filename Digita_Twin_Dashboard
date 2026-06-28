@@ -1,0 +1,329 @@
+import streamlit as st
+import pandas as pd
+import numpy as np
+import time
+import os
+import joblib
+import tensorflow as tf
+
+from Anomaly_DTG import calibrate_and_test_fall
+import respiration_DTG
+
+@st.cache_resource
+def load_gate_models():
+    gate_model   = tf.keras.models.load_model("best_binary_gate.keras")
+    gate_indices = [
+        0, 1, 12, 13, 19, 53, 60, 61, 70, 113, 114,
+        172, 179, 184, 198, 212, 215, 217, 218,
+        221, 225, 226, 232, 233
+    ]
+    return gate_model, gate_indices
+
+def get_all_motion_states(pcap_path, gate_model, gate_indices):
+    try:
+        import pywt
+        from scipy import signal
+        from CSIKit.reader import get_reader
+        from CSIKit.util import csitools
+        import gc
+
+        csiread  = get_reader(pcap_path)
+        csidata  = csiread.read_file(pcap_path)
+        csidata2, frames, _ = csitools.get_CSI(csidata)
+        del csidata
+        gc.collect()
+
+        Nfft     = int(80 * 3.2)
+        csi_buff = np.zeros((frames, Nfft), dtype=np.float32)
+        for k in range(frames):
+            current = csidata2[k, :, 0, 0]
+            if current.shape[0] == Nfft:
+                csi_buff[k, :] = current
+
+        PilotNull = [0,1,2,3,4,5,127,128,129,251,252,253,254,255,
+                     24,52,88,116,138,166,202,230]
+        csi_buff = np.delete(csi_buff, PilotNull, axis=1)
+
+        medianCSI = np.zeros_like(csi_buff)
+        for sc in range(csi_buff.shape[1]):
+            medianCSI[:, sc] = signal.medfilt(csi_buff[:, sc], 3)
+
+        def DWT1(data, wavelet='db4'):
+            out = data.copy()
+            for i in range(out.shape[1]):
+                coeff = pywt.wavedec(out[:, i], wavelet, level=4)
+                for ix in range(1, len(coeff)):
+                    s = np.std(coeff[ix])
+                    if s > 0 and not np.isnan(s):
+                        coeff[ix] = pywt.threshold(coeff[ix], s/2)
+                rec = pywt.waverec(coeff, wavelet)
+                out[:, i] = rec[:len(data[:, i])]
+            return out
+
+        csi_d = DWT1(medianCSI)
+        csi_d = csi_d[:, :234]
+        csi_d = np.nan_to_num(csi_d, nan=0.0)
+        csi_d = csi_d[:, gate_indices]
+
+        WINDOW_SIZE, STEP_SIZE = 100, 50
+        windows = np.array([
+            csi_d[start:start+WINDOW_SIZE]
+            for start in range(0, len(csi_d)-WINDOW_SIZE+1, STEP_SIZE)
+        ])
+
+        if len(windows) == 0:
+            return np.array([True])
+
+        # Normalize windows
+        mean = windows.mean(axis=1, keepdims=True)
+        std  = windows.std(axis=1, keepdims=True)
+        std[std < 1e-8] = 1.0
+        windows = (windows - mean) / std
+
+        probs = gate_model.predict(windows, verbose=0).flatten()
+        return probs < 0.5
+
+    except Exception as e:
+        st.error(f"Error in motion state extraction: {e}")
+        return np.array([True])
+
+# ==========================================
+# System Demonstration
+# ==========================================
+st.set_page_config(layout="wide", page_title="Digital Twin Dashboard")
+
+st.markdown("""
+<style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
+    * { font-family: 'Inter', sans-serif !important; }
+    header[data-testid="stHeader"] { display: none !important; }
+    .block-container {
+        padding-top: 1rem !important;
+        padding-bottom: 0rem !important;
+        margin-top: -70px !important;
+    }
+    div[data-testid="stMarkdownContainer"] h1,
+    div[data-testid="stMarkdownContainer"] h2 {
+        font-size: 1.8rem !important;
+        margin-bottom: -20px !important;
+        padding-bottom: 0px !important;
+    }
+    div[data-testid="stMarkdownContainer"] h3 {
+        font-size: 1.4rem !important;
+        margin-bottom: 5px !important;
+    }
+    div[data-testid="stMarkdownContainer"] h4 {
+        font-size: 1.1rem !important;
+        font-weight: 600 !important;
+        margin-bottom: -15px !important;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+def glowing_badge(text, color):
+    return f"""
+    <div style="display:inline-block;padding:5px 15px;border-radius:30px;
+    border:4px solid {color};box-shadow:0 0 13px {color},inset 0 0 8px {color};
+    color:{color};font-weight:bold;font-size:17px;margin-top:5px;">{text}</div>
+    """
+
+def glowing_circle(color):
+    return f"""
+    <div style="width:35px;height:35px;border-radius:50%;
+    background-color:{color};box-shadow:0 0 25px 8px {color};
+    margin:10px auto 20px auto;"></div>
+    """
+
+st.title("RF Personalized Digital Twin Live Monitoring")
+st.markdown("---")
+
+with st.sidebar:
+    st.header("System Status")
+    st.success("Connected to local live stream...")
+
+
+pcap_path = "./data/demo/noac_calib_fall3.pcap"
+
+if os.path.exists(pcap_path):
+    with st.spinner("Initializing Personalized Digital Twin..."):
+
+        gate_model, gate_indices = load_gate_models()
+
+        motion_states = get_all_motion_states(pcap_path, gate_model, gate_indices)
+
+        fall_indices, mse_test, delta_mse, thresh_mse = calibrate_and_test_fall(pcap_path)
+        fall_indices = [idx for idx in fall_indices if idx > 70]
+
+        rpm, wave, condition = respiration_DT.analyze_respiration(pcap_path)
+
+    st.success("Digital Twin Initialized!")
+    time.sleep(1)
+
+    main_layout   = st.empty()
+    alerts_layout = st.empty()
+    has_fallen    = False
+    total_steps   = len(delta_mse)
+
+    sleep_per_step = 1.0  
+    FALL_SKIP_WINDOWS = 5
+
+    for i in range(total_steps):
+        fall_idx      = min(i, len(delta_mse) - 1)
+        current_delta = delta_mse[fall_idx]
+
+        fall_frame = (i + FALL_SKIP_WINDOWS) * 10
+        gate_idx   = fall_frame // 50
+        gate_idx   = min(gate_idx, len(motion_states) - 1)
+
+        if gate_idx > 0 and gate_idx < len(motion_states) - 1:
+            neighbors = motion_states[max(0, gate_idx-1):gate_idx+2]
+            is_static = bool(np.mean(neighbors) >= 0.5)
+        else:
+            is_static = bool(motion_states[gate_idx])
+
+        if fall_idx in fall_indices:
+            has_fallen = True
+
+        if has_fallen:
+            current_activity = "Fallen"
+        elif not is_static:
+            current_activity = "Walking"
+        else:
+            current_activity = "Resting"
+
+        with main_layout.container():
+            col1, col2, col3 = st.columns([0.8, 1.2, 1.2])
+
+            with col3:
+                with st.container(border=True):
+                    st.markdown("### Multi-Factor Anomaly Detection")
+                    m1, m2, m3 = st.columns(3)
+                    with m1:
+                        st.metric("MSE Error", f"{current_delta:.3f}",
+                                  "High" if has_fallen else "Normal",
+                                  delta_color="inverse" if has_fallen else "normal")
+                    with m2:
+                        st.metric("Threshold", f"{thresh_mse:.3f}", "Limit")
+                    with m3:
+                        st.metric("Status",
+                                  "Alert" if has_fallen else "Safe",
+                                  "-1"    if has_fallen else "1",
+                                  delta_color="inverse" if has_fallen else "normal")
+
+                    if len(delta_mse) > 0:
+                        live_data = pd.DataFrame({
+                            'MSE Error' : mse_test[:fall_idx+1],
+                            'Threshold' : [thresh_mse] * (fall_idx+1)
+                        })
+                        st.line_chart(live_data, height=179, color=["#29b5e8", "#FF0000"])
+
+            with col2:
+                with st.container(border=True):
+                    st.markdown("### Respiration")
+
+                    if has_fallen:
+                        st.error("Respiration monitoring offline — FALL ALERT!")
+                        st.metric("Breathing Rate", "OFFLINE")
+                        st.markdown(glowing_badge("Emergency", "#FF4B4B"), unsafe_allow_html=True)
+                    elif is_static and rpm is not None:
+                        color_code = "#36AF36" if condition == "Normal" else "#FF4B4B"
+                        badge_text = "Normal Pattern" if condition == "Normal" else condition
+                        st.metric("Breathing Rate", f"{rpm} RPM")
+                        st.markdown(glowing_badge(badge_text, color_code), unsafe_allow_html=True)
+                        wave_df = pd.DataFrame(wave, columns=["Amplitude"])
+                        st.line_chart(wave_df, height=200, color=[color_code])
+                    else:
+                        st.warning(f"Respiration paused — Subject is {current_activity}.")
+                        st.metric("Breathing Rate", "-- RPM")
+                        st.markdown(glowing_badge("Paused", "#A0AAB5"), unsafe_allow_html=True)
+
+            with col1:
+                with st.container(border=True):
+                    st.markdown("### Personal Identity")
+                    id_col1, id_col2 = st.columns([1, 3])
+                    with id_col1:
+                        
+                        st.image("./assets/user.png", width=70)
+                    with id_col2:
+                        st.caption("**Patient: Ahmed Al-Ali**")
+                        st.caption("ID: A731")
+                        st.caption("Age: 70")
+                        if has_fallen:
+                            st.markdown(glowing_badge("Emergency!", "#FF4B4B"), unsafe_allow_html=True)
+                        else:
+                            st.markdown(glowing_badge("Normal", "#36AF36"), unsafe_allow_html=True)
+
+                with st.container(border=True):
+                    st.markdown("### Motion Status")
+
+                    if has_fallen:
+                        act_icon = "./assets/fall_icon.png"
+                        confidence = "Fall Detected"
+                    elif not is_static:
+                        act_icon = "./assets/walking_icon.png"
+                        confidence = "Moving"
+                    else:
+                        act_icon = "./assets/static_icon.png"
+                        confidence = "Static"
+
+                    stat_col1, stat_col2 = st.columns([1, 3])
+                    with stat_col1:
+                        
+                        try:
+                            st.image(act_icon, width=70)
+                        except:
+                            st.info("Icon missing") 
+                    with stat_col2:
+                        st.write(f"**{current_activity}**")
+                        st.write(f"Status: {confidence}")
+
+        with alerts_layout.container():
+            with st.container(border=True):
+                st.markdown("#### Alerts Board")
+                a_col1, a_col2, a_col3 = st.columns(3)
+
+                fall_color       = "#ff4b4b" if has_fallen else "#36AF36"
+                inactivity_color = "#ffcc00" if (is_static and not has_fallen) else "#36AF36"
+                breath_color     = "#36AF36"
+                if not is_static or has_fallen:
+                    breath_color = "#808080"
+                elif condition not in ["Normal", "Unknown", "Paused"]:
+                    breath_color = "#ff4b4b"
+
+                with a_col1:
+                    st.markdown("<div style='text-align:center;'>", unsafe_allow_html=True)
+                    st.markdown(glowing_circle(fall_color), unsafe_allow_html=True)
+                    st.markdown("**Fall**")
+                    if has_fallen:
+                        st.caption("<span style='color:red;'>Fall Alert!</span>", unsafe_allow_html=True)
+                    else:
+                        st.caption("No Falls Detected", unsafe_allow_html=True)
+                    st.markdown("</div>", unsafe_allow_html=True)
+
+                with a_col2:
+                    st.markdown("<div style='text-align:center;'>", unsafe_allow_html=True)
+                    st.markdown(glowing_circle(inactivity_color), unsafe_allow_html=True)
+                    st.markdown("**Inactivity**")
+                    if is_static and not has_fallen:
+                        st.caption("<span style='color:orange;'>Static Mode</span>", unsafe_allow_html=True)
+                    else:
+                        st.caption("Activity Normal", unsafe_allow_html=True)
+                    st.markdown("</div>", unsafe_allow_html=True)
+
+                with a_col3:
+                    st.markdown("<div style='text-align:center;'>", unsafe_allow_html=True)
+                    st.markdown(glowing_circle(breath_color), unsafe_allow_html=True)
+                    st.markdown("**Breathing**")
+                    if not is_static or has_fallen:
+                        st.caption("Monitoring Paused", unsafe_allow_html=True)
+                    elif condition not in ["Normal", "Unknown"]:
+                        st.caption("<span style='color:red;'>Irregular!</span>", unsafe_allow_html=True)
+                    else:
+                        st.caption("Breathing Normal", unsafe_allow_html=True)
+                    st.markdown("</div>", unsafe_allow_html=True)
+
+        time.sleep(sleep_per_step)
+
+else:
+    st.error(f"❌ File not found: {pcap_path}")
+    st.info("Please place the demo file in the './data/demo/' folder.")

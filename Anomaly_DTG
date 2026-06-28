@@ -1,0 +1,190 @@
+import os
+import gc
+import pickle
+import numpy as np
+import tensorflow as tf
+from scipy.ndimage import median_filter
+from sklearn.preprocessing import StandardScaler
+
+from CSIKit.reader import get_reader
+from CSIKit.util import csitools
+
+
+# CONFIGURATION & HYPERPARAMETERS
+
+WINDOW_SIZE = 100
+STEP_SIZE   = 10
+BATCH_SIZE  = 32
+
+
+AUTOENCODER_MODEL_PATH = "./models/har_autoencoder.h5"
+SAFE_MAX_PATH          = "./models/safe_max.pkl"
+
+
+
+# DATA EXTRACTION & PREPROCESSING
+
+def extract_raw_csi(pcap_path):
+    """
+    Reads a PCAP file, extracts CSI data, filters out null subcarriers,
+    applies median filtering, and calculates the absolute temporal difference.
+    """
+    csiread = get_reader(pcap_path)
+    csidata = csiread.read_file(pcap_path)
+    csi, frames, subcarrier = csitools.get_CSI(csidata)
+    del csidata
+    gc.collect()
+
+    actual_nfft = csi.shape[1]
+    csi_buff    = np.zeros((frames, actual_nfft), dtype=np.float64)
+
+    # Extract amplitude
+    for k in range(frames):
+        current = np.abs(csi[k, :, 0, 0])
+        if current.shape[0] == actual_nfft:
+            csi_buff[k, :] = current
+
+    # Remove Pilot and Null subcarriers if NFFT is 256
+    if actual_nfft == 256:
+        PilotNull = [
+            0, 1, 2, 3, 4, 5, 127, 128, 129,
+            251, 252, 253, 254, 255,
+            24, 52, 88, 116, 138, 166, 202, 230
+        ]
+        csi_buff = np.delete(csi_buff, PilotNull, axis=1)
+
+    # Apply Median Filter to each subcarrier independently
+    for sc in range(csi_buff.shape[1]):
+        csi_buff[:, sc] = median_filter(csi_buff[:, sc], size=3)
+
+    # Handle NaN values and compute temporal difference
+    csi_clean = np.nan_to_num(csi_buff)
+    csi_diff  = np.abs(np.diff(csi_clean, axis=0))
+    
+    # Pad the first row to maintain frame count
+    csi_diff  = np.vstack([np.zeros((1, csi_diff.shape[1])), csi_diff])
+    
+    return csi_diff
+
+
+def create_ae_windows(data, window_size, step_size):
+    """
+    Segments the continuous CSI stream into overlapping windows 
+    for the Autoencoder model.
+    """
+    windows = []
+    for start in range(0, len(data) - window_size + 1, step_size):
+        end = start + window_size
+        w   = data[start:end]
+        if w.shape[0] == window_size:
+            windows.append(w)
+    return np.array(windows)
+
+
+
+# FALL DETECTION & DIGITAL TWIN CALIBRATION
+
+def calibrate_and_test_fall(test_file, calibration_seconds=60, skip_seconds=5):
+    """
+    Creates a Personalized Digital Twin by calibrating on the subject's 
+    normal movement data, then tests the remaining signal for fall anomalies.
+    """
+    
+    # Load base constraints and the pre-trained Autoencoder
+    with open(SAFE_MAX_PATH, "rb") as f:
+        safe_max = pickle.load(f)
+        
+    autoencoder = tf.keras.models.load_model(AUTOENCODER_MODEL_PATH)
+    
+    # Extract and clean test file
+    test_raw = extract_raw_csi(test_file)
+    test_raw[np.isinf(test_raw)] = 0.0
+    test_raw[np.isnan(test_raw)] = 0.0
+    test_raw = np.clip(test_raw, 0.0, safe_max)
+    
+    # Define sampling rate
+    PACKETS_PER_SECOND = 10.0
+    
+    # Skip initial noisy frames (e.g., subject walking into the room)
+    skip_frames = int(skip_seconds * PACKETS_PER_SECOND)
+    if len(test_raw) > skip_frames:
+        test_raw = test_raw[skip_frames:]
+
+    # Define calibration period dynamically (max 60 seconds or 60% of data)
+    calib_frames = int(calibration_seconds * PACKETS_PER_SECOND)
+    calib_frames = min(calib_frames, int(len(test_raw) * 0.60))
+    
+
+    # Personal Calibration (Digital Twin Step)
+
+    personal_scaler = StandardScaler()
+    personal_scaler.fit(test_raw[:calib_frames])
+    
+    test_scaled = personal_scaler.transform(test_raw)
+    X_test      = create_ae_windows(test_scaled, WINDOW_SIZE, STEP_SIZE)
+    
+    # Compute Mean Squared Error (MSE) from Autoencoder reconstruction
+    reconstructions = autoencoder.predict(X_test, verbose=0)
+    mse_test        = np.mean(np.square(X_test - reconstructions), axis=(1, 2))
+    
+    # Calculate MSE Delta for sudden spike detection
+    delta     = np.abs(np.diff(mse_test))
+    delta_mse = np.insert(delta, 0, 0)
+
+    # Establish Personal Thresholds
+    calibration_windows = int(calib_frames / STEP_SIZE)
+    calib_mse           = mse_test[:calibration_windows]
+    personal_mean       = np.mean(calib_mse)
+    personal_std        = np.std(calib_mse)
+    
+
+    PERSONAL_THRESHOLD  = personal_mean + 2.1 * personal_std
+
+    # Identify potential anomalies
+    candidates   = np.where(mse_test > PERSONAL_THRESHOLD)[0]
+    valid_spikes = [
+        idx for idx in candidates 
+        if idx >= calibration_windows and idx < (len(mse_test) - 25)
+    ]
+
+
+    # Fall Verification Logic
+
+    actual_falls        = 0
+    last_confirmed_fall = -50
+    confirmed_indices   = []
+    
+    for idx in valid_spikes:
+        # Ignore spikes that occur too close to a previous fall
+        if idx - last_confirmed_fall < 20:
+            continue
+            
+        # Ignore extreme spikes (likely equipment glitch, not a human fall)
+        if mse_test[idx] > 3.5 * personal_mean:
+            continue
+
+        # Extract post-impact windows to verify immobility
+        post_short  = mse_test[idx + 1 : idx + 8]
+        post_medium = mse_test[idx + 1 : idx + 16]
+        
+        var_short   = np.var(post_short)
+        var_medium  = np.var(post_medium)
+        mean_post   = np.mean(post_medium)
+        
+        # Adaptive variance thresholds based on personal baseline
+        allowed_var_short  = max(0.005, personal_std * 0.25)
+        allowed_var_medium = max(0.010, personal_std * 0.45)
+
+        # Verification conditions
+        cond_immobile_short  = var_short  < allowed_var_short
+        cond_immobile_medium = var_medium < allowed_var_medium
+        cond_elevated_post   = mean_post  > personal_mean
+        cond_after_calib     = idx >= calibration_windows
+
+        # Confirm fall if all post-impact conditions are met
+        if cond_immobile_short and cond_immobile_medium and cond_elevated_post and cond_after_calib:
+            actual_falls += 1
+            last_confirmed_fall = idx
+            confirmed_indices.append(idx)
+
+    return confirmed_indices, mse_test, delta_mse, PERSONAL_THRESHOLD
